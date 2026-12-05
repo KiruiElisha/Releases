@@ -1,0 +1,206 @@
+name: Build desktop app
+
+# Builds the JEMKAS desktop app from the private pharma repository and publishes it here.
+# It runs in this public repository because GitHub-hosted runners are free for public repos.
+# The steps mirror pharma's .github/workflows/release-desktop.yml.
+#
+# Secrets in this repository (Settings → Secrets and variables → Actions):
+#   TAURI_SIGNING_PRIVATE_KEY (and _PASSWORD if it has one)  signs installers for background updates
+#   PHARMA_TOKEN   (or PHARMA_REPO_TOKEN / DESKTOP_RELEASES_TOKEN) a token with read access to KiruiElisha/pharma's contents
+#
+# Run it from the Actions tab (Run workflow), or push a change to RELEASE (a line saying why);
+# "ref" picks the pharma branch, tag or commit to build (main by default).
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: pharma branch, tag or commit to build
+        default: main
+  push:
+    branches: [main]
+    paths:
+      - RELEASE
+      - .github/workflows/build-desktop.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-desktop
+  cancel-in-progress: false
+
+env:
+  PHARMA_REF: ${{ inputs.ref || 'main' }}
+  # whichever name the read token was saved under
+  PHARMA_TOKEN: ${{ secrets.PHARMA_TOKEN || secrets.PHARMA_REPO_TOKEN || secrets.DESKTOP_RELEASES_TOKEN || secrets.GH_TOKEN || secrets.TOKEN }}
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release_id: ${{ steps.release.outputs.result }}
+      pubkey: ${{ steps.updater.outputs.pubkey }}
+      updates: ${{ steps.updater.outputs.updates }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: KiruiElisha/pharma
+          ref: ${{ env.PHARMA_REF }}
+          token: ${{ env.PHARMA_TOKEN }}
+          path: pharma
+
+      - name: Read the updater public key
+        id: updater
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          pubkey="$(python3 pharma/desktop/scripts/updater_pubkey.py)"
+          echo "pubkey=$pubkey" >> "$GITHUB_OUTPUT"
+          if [[ -n "$pubkey" ]]; then
+            echo "updates=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "updates=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Background updates are off: set the TAURI_SIGNING_PRIVATE_KEY secret."
+          fi
+
+      # One past the highest desktop-v version released here, so installed apps see it as newer.
+      - name: Work out the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base=$(jq -r .version pharma/desktop/src-tauri/tauri.conf.json | cut -d. -f1-2)
+          last=$(gh api "repos/${{ github.repository }}/releases?per_page=100" --jq \
+            '[.[].tag_name | select(startswith("desktop-v'"$base"'.")) | ltrimstr("desktop-v'"$base"'.") | tonumber] | max // 0')
+          version="$base.$((last + 1))"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building $version from pharma $PHARMA_REF"
+
+      - name: Create draft release
+        id: release
+        uses: actions/github-script@v7
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        with:
+          script: |
+            const { data } = await github.rest.repos.createRelease({
+              ...context.repo,
+              tag_name: `desktop-v${process.env.VERSION}`,
+              target_commitish: context.sha,
+              name: `JEMKAS desktop ${process.env.VERSION}`,
+              body: [
+                'Native JEMKAS app for Windows, macOS and Linux.',
+                '',
+                'On first launch, pick which app this computer is for; it opens straight there afterwards. Switch any time from **File → Switch App…**. Installed apps update themselves in the background.',
+                '',
+                '- **Windows:** `.msi` or `-setup.exe`',
+                '- **macOS:** `.dmg` (universal — Apple silicon and Intel)',
+                '- **Linux:** `.AppImage`, `.deb` or `.rpm`',
+                '',
+                'Builds are not code-signed yet: Windows SmartScreen and macOS Gatekeeper will warn on first open (macOS: right-click → Open).',
+              ].join('\n'),
+              draft: true,
+            })
+            return data.id
+
+  build:
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            args: ""
+          - platform: macos-latest
+            args: "--target universal-apple-darwin"
+          - platform: windows-latest
+            args: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: KiruiElisha/pharma
+          ref: ${{ env.PHARMA_REF }}
+          token: ${{ env.PHARMA_TOKEN }}
+
+      - name: Stamp the version
+        shell: bash
+        run: |
+          jq --arg v "${{ needs.create-release.outputs.version }}" '.version = $v' \
+            desktop/src-tauri/tauri.conf.json > tauri.conf.tmp
+          mv tauri.conf.tmp desktop/src-tauri/tauri.conf.json
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Cache cargo & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
+            librsvg2-dev patchelf libgtk-3-dev
+
+      - name: Install tauri-cli
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Tidy the signing key
+        if: needs.create-release.outputs.updates == 'true'
+        shell: bash
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [[ "$KEY" == *"untrusted comment:"* ]]; then
+            key="$(printf '%s\n' "$KEY" | base64 | tr -d '\n')"
+          else
+            key="$(printf '%s' "$KEY" | tr -d '[:space:]')"
+          fi
+          while (( ${#key} % 4 )); do key+="="; done
+          echo "::add-mask::$key"
+          echo "TAURI_SIGNING_PRIVATE_KEY=$key" >> "$GITHUB_ENV"
+
+      - name: Build and upload to the release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          JEMKAS_UPDATER_PUBKEY: ${{ needs.create-release.outputs.updates == 'true' && needs.create-release.outputs.pubkey || '' }}
+          JEMKAS_UPDATE_FEED: https://github.com/${{ github.repository }}/releases/latest/download/latest.json
+        with:
+          projectPath: desktop
+          tauriScript: cargo tauri
+          owner: ${{ github.repository_owner }}
+          repo: ${{ github.event.repository.name }}
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          includeUpdaterJson: ${{ needs.create-release.outputs.updates == 'true' }}
+          args: >-
+            ${{ matrix.args }}
+            ${{ needs.create-release.outputs.updates == 'true' && format('--config {{"bundle":{{"createUpdaterArtifacts":true}},"plugins":{{"updater":{{"pubkey":"{0}"}}}}}}', needs.create-release.outputs.pubkey) || '' }}
+
+  publish-release:
+    needs: [create-release, build]
+    if: ${{ !cancelled() && needs.create-release.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        uses: actions/github-script@v7
+        env:
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        with:
+          script: |
+            const release_id = Number(process.env.RELEASE_ID)
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, { ...context.repo, release_id })
+            if (!assets.some((a) => a.name.endsWith('-setup.exe'))) {
+              core.setFailed('No Windows installer was uploaded, so the release stays a draft.')
+              return
+            }
+            await github.rest.repos.updateRelease({ ...context.repo, release_id, draft: false, make_latest: 'true' })
