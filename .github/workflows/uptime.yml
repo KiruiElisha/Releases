@@ -1,0 +1,31 @@
+# Outside check that the Nergaa platform answers. A failed run is GitHub's email to you (Settings →
+# Notifications → Actions: "Send notifications for failed workflows only"). It lives here, in a public
+# repo, because GitHub-hosted runners are free for public repos; every 30 minutes in the private
+# nergaa-cloud repo cost about 1,440 billed minutes a month. It only reads public URLs, no secrets.
+# GitHub pauses schedules in a public repo after 60 days without commits: re-enable it from the
+# Actions tab if that happens.
+name: uptime
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Platform answers
+        run: |
+          fail=0
+          check() {   # name, url, text the answer must contain
+            body=$(curl -sS --max-time 20 --retry 2 --retry-delay 10 "$2") || { echo "::error::$1: no answer from $2"; fail=1; return; }
+            grep -q "$3" <<<"$body" || { echo "::error::$1: $2 answered without '$3'"; fail=1; return; }
+            echo "ok  $1"
+          }
+          check "Press"            https://cloud.nergaa.cloud/api/method/ping  pong
+          check "Dashboard"        https://cloud.nergaa.cloud/dashboard/login  "<html"
+          check "Website"          https://nergaa.cloud/                       "<html"
+          check "WhatsApp gateway" https://whatsapp.nergaa.cloud/health        '"ok":true'
+          exit $fail
