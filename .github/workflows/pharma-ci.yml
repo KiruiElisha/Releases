@@ -1,0 +1,169 @@
+name: Pharma checks
+
+# Runs pharma's own CI (.github/workflows/ci.yml and linter.yml in the private
+# pharma repository) here, because GitHub-hosted runners are free for public
+# repositories and pharma's own runs are stopped by its Actions billing.
+#
+# Uses the same read token as build-desktop.yml (PHARMA_TOKEN or one of its
+# other names). The token only reads pharma, so results show here, not on the
+# pharma pull request: open this run from the Actions tab to see them.
+#
+# Note: this repository is public, so these logs are public too. A failing test
+# can print lines of pharma's code or its tracebacks into them.
+#
+# Run it from the Actions tab (Run workflow) with a pharma branch, tag or commit,
+# or change CI_REF to a pharma branch and push or open a pull request here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: pharma branch, tag or commit to check
+        default: main
+  push:
+    branches: [main]
+    paths:
+      - CI_REF
+      - .github/workflows/pharma-ci.yml
+  pull_request:
+    paths:
+      - CI_REF
+      - .github/workflows/pharma-ci.yml
+
+permissions:
+  contents: read
+
+env:
+  PHARMA_TOKEN: ${{ secrets.PHARMA_TOKEN || secrets.PHARMA_REPO_TOKEN || secrets.DESKTOP_RELEASES_TOKEN || secrets.GH_TOKEN || secrets.TOKEN }}
+
+jobs:
+  ref:
+    name: Pick the pharma ref
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.pick.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: pick
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          ref="$INPUT_REF"
+          if [[ -z "$ref" && -f CI_REF ]]; then ref="$(head -n1 CI_REF | tr -d '[:space:]')"; fi
+          ref="${ref:-main}"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "### Checking pharma at \`$ref\`" >> "$GITHUB_STEP_SUMMARY"
+
+  linter:
+    name: Frappe Linter
+    needs: ref
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pharma-lint-${{ needs.ref.outputs.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: KiruiElisha/pharma
+          ref: ${{ needs.ref.outputs.ref }}
+          token: ${{ env.PHARMA_TOKEN }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          cache: pip
+      - uses: pre-commit/action@v3.0.0
+      - name: Download Semgrep rules
+        run: git clone --depth 1 https://github.com/frappe/semgrep-rules.git frappe-semgrep-rules
+      - name: Run Semgrep rules
+        run: |
+          pip install semgrep
+          semgrep scan --error --config ./frappe-semgrep-rules/rules --config r/python.lang.correctness --exclude frappe-semgrep-rules
+
+  deps:
+    name: Vulnerable Dependency Check
+    needs: ref
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - uses: actions/checkout@v4
+        with:
+          repository: KiruiElisha/pharma
+          ref: ${{ needs.ref.outputs.ref }}
+          token: ${{ env.PHARMA_TOKEN }}
+      - name: Install and run pip-audit
+        run: |
+          pip install pip-audit
+          pip-audit --desc on .
+
+  server:
+    name: Server
+    needs: ref
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pharma-server-${{ needs.ref.outputs.ref }}
+      cancel-in-progress: true
+    services:
+      redis-cache:
+        image: redis:alpine
+        ports:
+          - 13000:6379
+      redis-queue:
+        image: redis:alpine
+        ports:
+          - 11000:6379
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: --health-cmd="mariadb-admin ping" --health-interval=5s --health-timeout=2s --health-retries=3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: KiruiElisha/pharma
+          ref: ${{ needs.ref.outputs.ref }}
+          token: ${{ env.PHARMA_TOKEN }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          check-latest: true
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/*requirements.txt', '**/pyproject.toml', '**/setup.py', '**/setup.cfg') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+      - name: Install MariaDB Client
+        run: |
+          sudo apt update
+          sudo apt-get install -y mariadb-client
+      - name: Setup
+        run: |
+          pip install frappe-bench
+          bench init --skip-redis-config-generation --skip-assets --frappe-branch version-16 --python "$(which python)" ~/frappe-bench
+      - name: Install
+        working-directory: /home/runner/frappe-bench
+        run: |
+          bench get-app --branch version-16 erpnext
+          bench get-app --branch version-16 hrms
+          bench get-app pharma $GITHUB_WORKSPACE
+          bench setup requirements --dev
+          bench new-site --db-root-password root --admin-password admin test_site
+          bench --site test_site install-app erpnext hrms pharma
+          bench build
+        env:
+          CI: 'Yes'
+      - name: Run Tests
+        working-directory: /home/runner/frappe-bench
+        run: |
+          bench --site test_site set-config allow_tests true
+          bench --site test_site run-tests --app pharma
+        env:
+          TYPE: server
