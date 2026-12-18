@@ -67,6 +67,8 @@ jobs:
           repository: KiruiElisha/pharma
           ref: ${{ needs.ref.outputs.ref }}
           token: ${{ env.PHARMA_TOKEN }}
+          # Full history, so Semgrep can compare against main (see below).
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: '3.14'
@@ -77,7 +79,15 @@ jobs:
       - name: Run Semgrep rules
         run: |
           pip install semgrep
-          semgrep scan --error --config ./frappe-semgrep-rules/rules --config r/python.lang.correctness --exclude frappe-semgrep-rules
+          # pharma's own linter runs `semgrep ci`, which on a pull request
+          # reports only what the change adds. Do the same: findings already
+          # on main don't fail a branch. On main itself everything is scanned.
+          base=$(git merge-base HEAD origin/main)
+          if [ "$base" = "$(git rev-parse HEAD)" ]; then
+            semgrep scan --error --config ./frappe-semgrep-rules/rules --config r/python.lang.correctness --exclude frappe-semgrep-rules
+          else
+            semgrep scan --error --baseline-commit "$base" --config ./frappe-semgrep-rules/rules --config r/python.lang.correctness --exclude frappe-semgrep-rules
+          fi
 
   deps:
     name: Vulnerable Dependency Check
